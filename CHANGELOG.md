@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- An order hid the whole train, not just the ordered model. With the cars of a train on order, its locomotive was missing from the list of old models and could not be replaced, and the other way round. Now only the ordered model leaves the list; the locomotive and the cars of one train can be replaced or ordered separately. Two orders on the same train run one after the other, so the second one keeps what the first one built.
+
 ## [1.2.0] - 2026-10-21
 
 ### Added

@@ -387,8 +387,16 @@ local function useOf(v, cfg)
 	return { vehicle = v, parts = cfg.vehicles, keys = keys, units = units }
 end
 
--- returns the entries by key and the parts of every vehicle read (partsOf); vehicles in skip (the queue's) are left
--- out: a vehicle on order is not offered again (user decision 20.10.2026)
+-- Key of one order slot: a vehicle together with the old model ordered in it. An order covers only the parts of
+-- that model; the other models in the same vehicle (e.g. the locomotive in front of ordered cars) stay free
+-- (bug report 13.12.2026: ordering the cars of a train hid its locomotive).
+local function slotOf(entity, altKey)
+	return string.format("%.0f", entity) .. ":" .. tostring(altKey)
+end
+
+-- returns the entries by key and the parts of every vehicle read (partsOf); parts whose order slot is in skip
+-- (the queue's, slotOf) are left out: a model on order is not offered again in that vehicle (user decision
+-- 20.10.2026), the vehicle's other models are
 local function fleet(skip)
 	local byKey, partsByVehicle = {}, {}
 	-- uses: every vehicle this entry is in, with the entry of each of its parts, so the residual value can
@@ -400,14 +408,14 @@ local function fleet(skip)
 		if not seen[key] then seen[key] = true; e.vehicles = e.vehicles + 1 end
 	end
 	for __, v in ipairs(ownVehicles()) do
-		local tv = not (skip and skip[v]) and api.engine.getComponent(v, CT.TRANSPORT_VEHICLE)
+		local tv = api.engine.getComponent(v, CT.TRANSPORT_VEHICLE)
 		local cfg = tv and tv.transportVehicleConfig
 		if cfg then
 			partsByVehicle[v] = partsOf(cfg)
 			local seen = {}
 			local use = useOf(v, cfg)
 			for __, key in ipairs(use.units) do
-				if key then add(key, tv, seen) end
+				if key and not (skip and skip[slotOf(v, key)]) then add(key, tv, seen) end
 			end
 			for key in pairs(seen) do local u = byKey[key].uses; u[#u + 1] = use end
 		end
@@ -840,7 +848,7 @@ local FAILURES_TO_DROP = 3 -- commands the game answered with false before the v
 local function newQueue()
 	return {
 		jobs = {}, -- { id, alt, neu, open = { { entity, birth, failures } ... }, done, skipped = { sold, replaced, reused, rejected }, blocked, cost, short }
-		byEntity = {}, -- entity -> job id, so a vehicle is queued once
+		byEntity = {}, -- order slot (slotOf: vehicle and old model) -> job id, so a model in a vehicle is queued once
 		reserve = 0, -- money that stays on the account
 		paused = false,
 		nextId = 1,
@@ -907,10 +915,11 @@ local function parseQueue(s)
 				local e, b = piece:match("^(%d+)/(%d+)$")
 				e, b = countValue(e), countValue(b)
 				if not (e and b) then return nil end
-				-- a vehicle in two jobs (should not happen): the first keeps it
-				if not byEntity[e] then
+				-- a slot in two jobs (should not happen): the first keeps it
+				local slot = slotOf(e, job.alt)
+				if not byEntity[slot] then
 					job.open[#job.open + 1] = { entity = e, birth = b, failures = 0 }
-					byEntity[e] = id
+					byEntity[slot] = id
 				end
 			end
 		end
@@ -1008,6 +1017,12 @@ local function indexOf(job, e)
 	return nil
 end
 
+-- a command for vehicle e is under way for an order of the old model altKey
+local function inflightFor(e, altKey)
+	local f = queue.inflight[e]
+	return f ~= nil and f.alt == altKey
+end
+
 -- a command answered, cancelled or given up
 local function settle(e)
 	if queue.inflight[e] then
@@ -1024,19 +1039,21 @@ local function pruneJobs()
 	end
 end
 
--- Takes the entities out of the jobs they are queued in. A vehicle whose command is under way stays. A job left
--- without vehicles goes. Returns how many. Since vehicles on order leave the window's lists (fleet, user decision
--- 20.10.2026) the window no longer hands queued vehicles over; this stays as a guard should one slip through.
-local function release(entities)
+-- Takes the entities out of the jobs they are queued in for the old model altKey; orders of other models in the
+-- same vehicles stay. A vehicle whose command for altKey is under way stays. A job left without vehicles goes.
+-- Returns how many. Since models on order leave the window's lists (fleet, user decision 20.10.2026) the window
+-- no longer hands queued vehicles over; this stays as a guard should one slip through.
+local function release(entities, altKey)
 	ensureLoaded()
 	local n = 0
 	for __, e in ipairs(entities) do
-		local id = queue.byEntity[e]
-		local job = id and not queue.inflight[e] and jobById(id)
+		local slot = slotOf(e, altKey)
+		local id = queue.byEntity[slot]
+		local job = id and not inflightFor(e, altKey) and jobById(id)
 		local i = job and indexOf(job, e)
 		if i then
 			table.remove(job.open, i)
-			queue.byEntity[e] = nil
+			queue.byEntity[slot] = nil
 			n = n + 1
 		end
 	end
@@ -1047,8 +1064,8 @@ local function release(entities)
 end
 
 -- releases the vehicles the window has just replaced itself, and saves when that changed the queue
-local function releaseReplaced(entities)
-	if release(entities) > 0 then writeSaveData() end
+local function releaseReplaced(entities, altKey)
+	if release(entities, altKey) > 0 then writeSaveData() end
 end
 
 -- queues the vehicles of list (as sorted by affordablePart) as one job; returns how many were queued and a note:
@@ -1059,17 +1076,18 @@ local function enqueue(altKey, neuKey, list)
 	if queue.foreign then return 0, "foreign" end
 	local entities = {}
 	for k, x in ipairs(list) do entities[k] = x.vehicle end
-	local moved = release(entities)
+	local moved = release(entities, altKey)
 	local job = { id = queue.nextId, alt = altKey, neu = neuKey, open = {}, done = 0, skipped = emptySkipped() }
 	local note = nil
 	local total = openCount()
 	for __, v in ipairs(entities) do
-		-- a vehicle still in an older job has a command under way there: that command decides
-		local free = not (queue.byEntity[v] or queue.inflight[v])
+		-- a vehicle still in an older job of this model has a command under way there: that command decides
+		local slot = slotOf(v, altKey)
+		local free = not (queue.byEntity[slot] or inflightFor(v, altKey))
 		if free and total >= Queue.MAX_QUEUED then note, free = "full", false end
 		if free then
 			job.open[#job.open + 1] = { entity = v, birth = birthOf(v), failures = 0 }
-			queue.byEntity[v] = job.id
+			queue.byEntity[slot] = job.id
 			total = total + 1
 		end
 	end
@@ -1089,7 +1107,7 @@ local function removeJob(id)
 	local job, k = jobById(id)
 	if not job then return end
 	for __, e in ipairs(job.open) do
-		queue.byEntity[e.entity] = nil
+		queue.byEntity[slotOf(e.entity, job.alt)] = nil
 		local f = queue.inflight[e.entity]
 		if f and f.job == id then settle(e.entity) end
 	end
@@ -1100,7 +1118,7 @@ end
 
 local function cancelAll()
 	for __, job in ipairs(queue.jobs) do
-		for __, e in ipairs(job.open) do queue.byEntity[e.entity] = nil end
+		for __, e in ipairs(job.open) do queue.byEntity[slotOf(e.entity, job.alt)] = nil end
 	end
 	queue.jobs = {}
 	queue.inflight, queue.inflightN, queue.cache = {}, 0, nil
@@ -1148,7 +1166,7 @@ end
 
 local function finishEntry(job, i)
 	local e = table.remove(job.open, i)
-	queue.byEntity[e.entity] = nil
+	queue.byEntity[slotOf(e.entity, job.alt)] = nil
 	job.done = job.done + 1
 	job.cost, job.short = nil, nil
 	queue.cache = nil
@@ -1156,7 +1174,7 @@ end
 
 local function dropEntry(job, i, reason)
 	local e = table.remove(job.open, i)
-	queue.byEntity[e.entity] = nil
+	queue.byEntity[slotOf(e.entity, job.alt)] = nil
 	job.skipped[reason] = job.skipped[reason] + 1
 	job.cost, job.short = nil, nil
 	queue.cache = nil
@@ -1214,7 +1232,7 @@ end
 -- tick is in, not per answer. Returns false when the command could not be sent.
 local function sendEntry(job, entry, checked, now)
 	local e = entry.entity
-	queue.inflight[e] = { job = job.id, sentAt = now, parts = checked.parts }
+	queue.inflight[e] = { job = job.id, alt = job.alt, sentAt = now, parts = checked.parts }
 	queue.inflightN = queue.inflightN + 1
 	local ok, err = pcall(api.cmd.sendCommand, api.cmd.makeVehicleReplaceCmd(e, checked.conf), function(__, success)
 		local f = queue.inflight[e]
@@ -1315,6 +1333,11 @@ local function queueTick()
 		local entry = job.open[i]
 		if not entry then
 			job, i = headJob(year, job), 1
+		elseif queue.inflight[entry.entity] then
+			-- the same vehicle is on order for another model too and its command went out in this tick: a second
+			-- command now would be built from the parts before the first and undo it. Strictly oldest first, so the
+			-- tick ends here; the next one starts once every answer is in
+			break
 		else
 			local checked, reason = checkHead(job, entry, t)
 			if not checked then
@@ -1380,7 +1403,7 @@ if not MvrQueueHost then log("mod entry point not available, queue host disabled
 
 Queue.loadKept, Queue.ensureLoaded, Queue.writeSaveData, Queue.openCount, Queue.jobById = loadKept, ensureLoaded, writeSaveData, openCount, jobById
 Queue.enqueue, Queue.removeJob, Queue.cancelAll, Queue.setReserve, Queue.setPaused = enqueue, removeJob, cancelAll, setReserve, setPaused
-Queue.release = releaseReplaced
+Queue.release, Queue.inflightFor = releaseReplaced, inflightFor
 Queue.num, Queue.host, Queue.queuedNow = num, MvrQueueHost, queuedNow
 end
 
@@ -1416,7 +1439,7 @@ local function replaceAll(altKey, neuKey, partial, queueRest)
 			-- the rest, oldest first; the vehicle the queue is replacing right now is already in the queue
 			rest = {}
 			for __, x in ipairs(sorted) do
-				if not only[x.vehicle] and not queue.inflight[x.vehicle] then rest[#rest + 1] = x end
+				if not only[x.vehicle] and not Queue.inflightFor(x.vehicle, altKey) then rest[#rest + 1] = x end
 			end
 		end
 	end
@@ -1426,9 +1449,9 @@ local function replaceAll(altKey, neuKey, partial, queueRest)
 		local tv = api.engine.getComponent(v, CT.TRANSPORT_VEHICLE)
 		local cfg = tv and tv.transportVehicleConfig
 		local conf, n = nil, 0
-		-- a vehicle on order stays with its order (user decision 20.10.2026), and one the queue has just sent a command
-		-- for would be replaced twice
-		local queued = queue.byEntity[v] or queue.inflight[v]
+		-- a model on order in this vehicle stays with its order (user decision 20.10.2026); a vehicle the queue has just
+		-- sent a command for, for any model, would be rebuilt from its old parts and that command undone
+		local queued = queue.byEntity[slotOf(v, altKey)] or queue.inflight[v]
 		if cfg and (only == nil or only[v]) and not queued then conf, n = rebuild(cfg, altInfo, neuInfo, t) end
 		if conf then
 			jobs[#jobs + 1] = { entity = v, conf = conf }
@@ -1449,7 +1472,7 @@ local function replaceAll(altKey, neuKey, partial, queueRest)
 	-- the newest order wins: the vehicles replaced now leave the jobs they were queued in
 	local direct = {}
 	for k, job in ipairs(jobs) do direct[k] = job.entity end
-	Queue.release(direct)
+	Queue.release(direct, altKey)
 	for __, job in ipairs(jobs) do
 		local entity = job.entity
 		api.cmd.sendCommand(api.cmd.makeVehicleReplaceCmd(entity, job.conf), function(__, success)
