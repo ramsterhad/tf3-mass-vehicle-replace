@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-14
+
 ### Fixed
 
 - An order hid the whole train, not just the ordered model. With the cars of a train on order, its locomotive was missing from the list of old models and could not be replaced, and the other way round. Now only the ordered model leaves the list; the locomotive and the cars of one train can be replaced or ordered separately. Two orders on the same train run one after the other, so the second one keeps what the first one built.
@@ -108,7 +110,8 @@ First public release. Versions 0.x were internal test builds.
 - Decorative models are hidden: copies without a store entry (e.g. from asset mods) and "fake" locomotives without engine and cargo.
 - English and German.
 
-[Unreleased]: https://github.com/ramsterhad/tf3-mass-vehicle-replace/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/ramsterhad/tf3-mass-vehicle-replace/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/ramsterhad/tf3-mass-vehicle-replace/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/ramsterhad/tf3-mass-vehicle-replace/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/ramsterhad/tf3-mass-vehicle-replace/compare/v1.0.3...v1.1.0
 [1.0.3]: https://github.com/ramsterhad/tf3-mass-vehicle-replace/compare/v1.0.2...v1.0.3
