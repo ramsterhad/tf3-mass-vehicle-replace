@@ -2925,6 +2925,97 @@ do -- own block: the main chunk is at the 200 local limit
 		clearQueue(tt)
 	end)
 
+	-- Bug report 13.12.2026: ordering the cars of a train hid its locomotive from the old list, and the other way
+	-- round. An order covers the ordered model in a vehicle, not the whole vehicle. Fleet: 100 = Ae 4/7 + 3 Avmz +
+	-- Bm 235, 102 = BR 50 + 2 Bm 235, 107 and 108 with a BR 50 each.
+	-- MOCK fields, not locals: the main chunk is at Lua's limit of 200 locals
+	function MOCK.orderRail(label, altKey, neuKey)
+		local tt = chooseRail(label, altKey, neuKey)
+		local box = queueBox(tt)
+		if box and box.props.value == 0 then box.props.onValueChange(1); tt = content(label .. ", box on") end
+		sent = {}
+		replaceButton(tt).props.onClick()
+		return content(label .. ", ordered")
+	end
+	-- the models a sent command builds for vehicle e, and the game carrying it out (the mock keeps parts as they are)
+	function MOCK.sentParts(e)
+		for _i, c in ipairs(sent) do
+			if c.e == e then
+				local ids = {}
+				for _j, part in ipairs(c.conf.vehicles) do ids[#ids + 1] = part.part.modelId end
+				return ids
+			end
+		end
+		return nil
+	end
+
+	section("ordered cars leave the locomotive of their train in the old list (bug report 13.12.2026)", function()
+		bankBalance = 0
+		local tt = MOCK.orderRail("cars ordered", "m3", "m2")
+		check(openEntries() == 2, "cars ordered: trains 100 and 102 expected: " .. tostring(saved().queue))
+		check(MOCK.oldEntry(tt, "m3") == nil, "cars ordered: Bm 235 still offered: " .. tostring(MOCK.oldEntry(tt, "m3")))
+		local br50, ae47 = MOCK.oldEntry(tt, "m5"), MOCK.oldEntry(tt, "m1")
+		check(br50 ~= nil and br50:find("3 Fahrzeuge", 1, true) ~= nil, "cars ordered: BR 50 of train 102 hidden: " .. tostring(br50))
+		check(ae47 ~= nil and ae47:find("2 Fahrzeuge", 1, true) ~= nil, "cars ordered: Ae 4/7 of train 100 hidden: " .. tostring(ae47))
+		-- replacing the locomotives at once reaches train 102 too and leaves the order of its cars alone
+		bankBalance = nil
+		combos(tt)[1].props.onValueChange("m5")
+		tt = content("cars ordered, BR 50")
+		combos(tt)[2].props.onValueChange("m4")
+		tt = content("cars ordered, BR 103")
+		sent = {}
+		replaceButton(tt).props.onClick()
+		check(sentIds() == "102,107,108", "cars ordered: locomotives replaced at once: " .. sentIds())
+		check(openEntries() == 2, "cars ordered: the order of the cars changed: " .. tostring(saved().queue))
+		local p = MOCK.sentParts(102)
+		step()
+		local saved102 = vehicles[102]
+		vehicle(102, p or { 5, 3, 3 })
+		-- the order then swaps only the cars of 102 and keeps its new locomotive
+		mountHost()
+		sent = {}
+		hostTick()
+		step()
+		check(sentIds() == "100,102", "cars ordered: queue sends " .. sentIds())
+		check(table.concat(MOCK.sentParts(102) or {}, ",") == "4,2,2", "cars ordered: new locomotive lost: " .. table.concat(MOCK.sentParts(102) or {}, ","))
+		check(openEntries() == 0, "cars ordered: entries left: " .. tostring(saved().queue))
+		vehicles[102] = saved102
+		bankBalance = 0
+	end)
+
+	section("cars and locomotive of one train in two orders: one command per train and tick", function()
+		bankBalance = 0
+		MOCK.orderRail("two orders, cars", "m3", "m2")
+		local tt = MOCK.orderRail("two orders, locomotives", "m5", "m4")
+		check(openEntries() == 5, "two orders: 2 trains with cars and 3 with locomotives expected: " .. tostring(saved().queue))
+		check(MOCK.oldEntry(tt, "m5") == nil and MOCK.oldEntry(tt, "m3") == nil, "two orders: ordered models still offered")
+		-- a new session reads both orders of train 102 back
+		local before = saved().queue
+		newSession()
+		mountHost()
+		check(saved().queue == before and openEntries() == 5, "two orders: not read back from the savegame: " .. tostring(saved().queue))
+		local q = openQueue(content("two orders, session"), "two orders")
+		check(#q.cards == 2, "two orders: two cards expected: " .. tostring(#q.cards))
+		closeQueue()
+		-- infinite money: the cars of 100 and 102 go first; the locomotive of 102 waits for the answer, built from
+		-- its parts before the cars it would undo them
+		local saved102 = vehicles[102]
+		bankBalance, sent = nil, {}
+		hostTick()
+		check(sentIds() == "100,102", "two orders: first tick " .. sentIds())
+		local p = MOCK.sentParts(102)
+		step()
+		vehicle(102, p or { 5, 3, 3 })
+		sent = {}
+		hostTick()
+		check(sentIds() == "102,107,108", "two orders: second tick " .. sentIds())
+		check(table.concat(MOCK.sentParts(102) or {}, ",") == "4,2,2", "two orders: cars of 102 undone: " .. table.concat(MOCK.sentParts(102) or {}, ","))
+		step()
+		check(openEntries() == 0, "two orders: entries left: " .. tostring(saved().queue))
+		vehicles[102] = saved102
+		bankBalance = 0
+	end)
+
 	section("savegame: a new session continues the queue, garbage is left alone", function()
 		local tt = queueTrucks("session", 0)
 		local before = saved().queue
